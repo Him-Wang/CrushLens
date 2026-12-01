@@ -147,6 +147,31 @@ function loadModel(ls) {
   ok(!validateConfirm('abc', 'abc').bad, '一致 → 通过');
   ok(validateConfirm('', '').bothEmpty, '全空 → 按不一致处理');
 
+  section('6. 备份导出 / 导入往返（P0 回归）');
+  const uid = 'u_bak';
+  await S.raw.put('partners', { id: 'p_bak', uid, name: '备份对象', platform: 'wechat' });
+  await S.raw.put('messages', { id: 'm_bak', uid, pid: 'p_bak', speaker: 'A', text: 'hi', ts: Date.now(), fp: 'fp1' });
+  await S.raw.put('batches', { id: 'b_bak', uid, pid: 'p_bak', createdAt: Date.now(), added: 1, skipped: 0, source: 'wechat' });
+  const bak = await S.exportBackup();
+  ok(bak.data && !Array.isArray(bak.data) && Array.isArray(bak.data.partners), '导出 data 是对象（不是数组）');
+  await S.raw.del('partners', 'p_bak');
+  await S.raw.del('messages', 'm_bak');
+  await S.raw.del('batches', 'b_bak');
+  const r = await S.importBackup(bak);
+  ok(r.rows >= 3, '导入备份恢复了记录（rows=' + r.rows + '）');
+  ok((await S.raw.getAll('partners')).some((p) => p.id === 'p_bak'), 'partner 已恢复');
+  ok((await S.raw.getAll('messages')).some((m) => m.id === 'm_bak'), 'message 已恢复');
+  ok((await S.raw.getAll('batches')).some((b) => b.id === 'b_bak'), 'batch 已恢复');
+
+  // 原型污染载荷：必须跳过该行，且不能污染 Object.prototype
+  const bad = { app: 'CrushLens', data: { partners: [JSON.parse('{"id":"p_evil","uid":"u","__proto__":{"polluted":1}}')] } };
+  const r2 = await S.importBackup(bad);
+  ok(r2.skipped >= 1, '带自有 __proto__ 的行被跳过');
+  ok(({}).polluted === undefined, '原型链未被污染');
+  let badFmt = null;
+  try { await S.importBackup({ app: 'CrushLens' }); } catch (e) { badFmt = e; }
+  ok(!!badFmt, '缺 data 的备份被明确拒绝');
+
   console.log('\n────────────────────────────────────────────');
   console.log('结果：' + pass + ' 通过 / ' + fail + ' 失败');
   process.exit(fail === 0 ? 0 : 1);

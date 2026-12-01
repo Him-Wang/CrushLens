@@ -141,6 +141,16 @@ function Get-TsPattern([string]$platform) {
   }
 }
 
+# 对外展示用路径：去掉用户名/绝对盘符，只留 ~ 之后的相对部分，
+# 避免网页端拿到 C:\Users\<用户名>\... 这类本机身份信息。
+function Get-DisplayPath([string]$p) {
+  if ([string]::IsNullOrWhiteSpace($p)) { return $p }
+  if ($UserHome -and $p.StartsWith($UserHome, [System.StringComparison]::OrdinalIgnoreCase)) {
+    return $p.Substring($UserHome.Length).TrimStart('\')
+  }
+  return $p
+}
+
 function Get-DisplayName([System.IO.FileInfo]$f) {
   $n = $f.BaseName
   $n = $n -replace '(的)?(微信|wechat|QQ|qq|钉钉|dingtalk)?\s*聊天记录', ''
@@ -296,7 +306,7 @@ function Get-AppList($running) {
       color     = $sp.color
       installed = $installed
       running   = $isRunning
-      dataDir   = $dataDir
+      dataDir   = (Get-DisplayPath $dataDir)
       dbState   = $dbState
       readable  = ($dbState -eq 'plain')
       hint      = $sp.hint
@@ -589,9 +599,8 @@ while ($loop) {
             ok          = $true
             version     = $Version
             host        = $env:COMPUTERNAME
-            user        = $env:USERNAME
             os          = [System.Environment]::OSVersion.VersionString
-            inbox       = $Inbox
+            inbox       = (Get-DisplayPath $Inbox)
             scanScope   = if ($ScanUserFolders) { 'inbox+userfolders' } else { 'inbox' }
             startedAt   = $Script:StartedAt.ToString('o')
             uptime      = [int]((Get-Date) - $Script:StartedAt).TotalSeconds
@@ -626,7 +635,7 @@ while ($loop) {
           }
           Send-Json $stream ([ordered]@{
               contacts  = @($list)
-              inbox     = $Inbox
+              inbox     = (Get-DisplayPath $Inbox)
               scannedAt = (Get-Date).ToString('o')
               inboxOnly = (-not $ScanUserFolders)
             }) 200 $origin

@@ -12,7 +12,17 @@
 
   const BASE_KEY = 'cl_api_base';
   const DEFAULT_BASE = 'https://crushlens-api.crushlens.workers.dev';
+  // 主登录态：Bearer Token。跨站 Cookie 在 Safari / 第三方 Cookie 拦截下会被丢弃，
+  // 所以 Cookie 只作为旧客户端兼容通道，前端一律优先带 Authorization。
+  const TOKEN_KEY = 'cl_session_token';
+  const OAUTH_STATE_KEY = 'cl_oauth_state';
+  const OAUTH_TO_KEY = 'cl_oauth_to';
   const enc = new TextEncoder();
+
+  function getToken() { try { return localStorage.getItem(TOKEN_KEY) || ''; } catch (e) { return ''; } }
+  function setToken(t) {
+    try { if (t) localStorage.setItem(TOKEN_KEY, String(t)); else localStorage.removeItem(TOKEN_KEY); } catch (e) { }
+  }
 
   function base() {
     try { return (localStorage.getItem(BASE_KEY) || DEFAULT_BASE).replace(/\/$/, ''); } catch (e) { return DEFAULT_BASE; }
@@ -41,9 +51,15 @@
   // 浏览器端 10 万次拉伸；返回 64 位 hex（password-equivalent，绝不落盘）
   async function stretch(password, saltHex) {
     assertSecure();
+    // GitHub 账号的 salt 是 null：以前会在这里抛 TypeError，
+    // 现在先拦成可读的业务错误，避免用户看到 "Cannot read properties of null"。
+    const salt = String(saltHex || '');
+    if (!/^[0-9a-f]{32}$/i.test(salt)) {
+      throw new Error('这个邮箱的账号不能用密码方式操作，请改用 GitHub 登录');
+    }
     const key = await crypto.subtle.importKey('raw', enc.encode(String(password)), 'PBKDF2', false, ['deriveBits']);
     const bits = await crypto.subtle.deriveBits(
-      { name: 'PBKDF2', salt: hexToBuf(saltHex), iterations: 100000, hash: 'SHA-256' }, key, 256
+      { name: 'PBKDF2', salt: hexToBuf(salt), iterations: 100000, hash: 'SHA-256' }, key, 256
     );
     return bufToHex(bits);
   }
@@ -51,13 +67,17 @@
   async function req(path, opts) {
     if (!configured()) throw Object.assign(new Error('还没有配置云端接口地址，请在「设置 → 模型与云端」里填写'), { code: 'NOT_CONFIGURED' });
     const o = opts || {};
+    const headers = {};
+    if (o.body) headers['Content-Type'] = 'application/json';
+    const tk = getToken();
+    if (tk) headers['Authorization'] = 'Bearer ' + tk;
     let resp;
     try {
       resp = await fetch(base() + path, {
         method: o.method || 'GET',
-        credentials: 'include', // 携带跨站会话 Cookie（SameSite=None; Secure）
+        credentials: 'include', // Cookie 仅作兼容；真正的主通道是 Authorization
         cache: 'no-store',
-        headers: o.body ? { 'Content-Type': 'application/json' } : {},
+        headers,
         body: o.body ? JSON.stringify(o.body) : undefined,
         signal: o.signal
       });
@@ -66,9 +86,13 @@
     }
     let data = null;
     try { data = await resp.json(); } catch (e) { data = null; }
+    if (resp.status === 401) setToken('');
     if (!resp.ok) {
       throw Object.assign(new Error((data && data.error) || ('服务返回 ' + resp.status)), { code: data && data.code, status: resp.status });
     }
+    // /login、/register、/gh/callback、/session/refresh 会把 token 放在响应体里，
+    // 这里统一落盘，调用方无需逐个处理。
+    if (data && data.token) setToken(data.token);
     return data;
   }
 
@@ -77,6 +101,7 @@
 
   async function register(email, code, password, name) {
     const s = await req('/salt?email=' + encodeURIComponent(email));
+    if (s && s.provider === 'github') throw new Error('这个邮箱是 GitHub 账号，请用 GitHub 按钮登录');
     const stretched = await stretch(password, s.salt);
     const d = await req('/register', { method: 'POST', body: { email, code, salt: s.salt, stretched, name } });
     return d;
@@ -92,12 +117,20 @@
 
   async function resetPassword(email, code, password) {
     const s = await req('/salt?email=' + encodeURIComponent(email));
+    if (!s || !s.exists) throw new Error('没有找到这个账号，先注册');
+    if (s.provider === 'github') throw new Error('GitHub 账号无需重置密码，请用 GitHub 按钮登录');
     const stretched = await stretch(password, s.salt);
     return req('/password/reset', { method: 'POST', body: { email, code, salt: s.salt, stretched } });
   }
 
-  function logout() { return req('/logout', { method: 'POST' }).catch(() => null); }
+  function logout() {
+    return req('/logout', { method: 'POST' })
+      .catch(() => null)
+      .then((r) => { setToken(''); return r; });
+  }
   function me() { return req('/me'); }
+  // 滑动续期：服务端重新签发 7 天 Cookie，避免「本地还登录着、云端已过期」
+  function refreshSession() { return req('/session/refresh', { method: 'POST' }); }
   function adminAccounts() { return req('/admin/accounts'); }
   function syncCounts(partnerCount) { return req('/account/sync-counts', { method: 'POST', body: { partner_count: partnerCount } }); }
 
@@ -115,18 +148,32 @@
       .then(() => true)
       .catch(() => false);
   }
-  // 开发端：从服务端读真实统计（白名单账号），可选 mirror=1 触发 GitHub 镜像。
-  function adminStats(days, mirror) {
-    return req('/admin/stats' + '?days=' + encodeURIComponent(days || 14) + (mirror ? '&mirror=1' : ''));
+  // 开发端：从服务端读真实统计（白名单账号）。只读，不触发任何写操作。
+  function adminStats(days) {
+    return req('/admin/stats' + '?days=' + encodeURIComponent(days || 14));
+  }
+  // 镜像单独走 POST：有副作用，必须能被 CSRF 守卫（Origin 校验）覆盖。
+  function mirrorStats(days) {
+    return req('/admin/mirror?days=' + encodeURIComponent(days || 30), { method: 'POST' });
   }
 
   // GitHub 登录：整页跳转到 Worker；授权后 GitHub 带 code/state 回到站点 /?gh=1，
   // 前端 boot() 再调用 githubCallback 把 code/state 转交服务端换取会话 Cookie。
   // 前端全程不接触 access_token / client_secret。
-  // to='admin' 时由 Worker 记住回跳目标，登录完成后前端把用户送到开发端。
+  // state 由浏览器生成并存 sessionStorage，回调后本地比对；不依赖跨站 Cookie。
+  // to='admin' 只存在 sessionStorage，登录完成后前端自己决定送去开发端。
   function githubLogin(to) {
     if (!configured()) throw new Error('还没有配置云端接口地址');
-    location.href = base() + '/gh/login' + (to ? '?to=' + encodeURIComponent(to) : '');
+    const a = new Uint8Array(16);
+    crypto.getRandomValues(a);
+    const state = bufToHex(a);
+    try {
+      sessionStorage.setItem(OAUTH_STATE_KEY, state);
+      sessionStorage.setItem(OAUTH_TO_KEY, to || '');
+    } catch (e) {
+      throw new Error('当前浏览器不允许保存登录状态，请检查隐私设置');
+    }
+    location.href = base() + '/gh/login?state=' + encodeURIComponent(state) + (to ? '&to=' + encodeURIComponent(to) : '');
   }
 
   // 把 GitHub 回调的 code/state 转交 Worker。服务端用它换 token（client_secret
@@ -138,7 +185,8 @@
 
   root.CLApi = {
     BASE_KEY, DEFAULT_BASE, base, configured, setBase, stretch, req,
-    sendCode, register, login, resetPassword, logout, me, adminAccounts, syncCounts, githubLogin, githubCallback,
-    TELEMETRY_KEY, telemetryEnabled, setTelemetry, reportUsage, adminStats
+    TOKEN_KEY, OAUTH_STATE_KEY, OAUTH_TO_KEY, getToken, setToken,
+    sendCode, register, login, resetPassword, logout, me, refreshSession, adminAccounts, syncCounts, githubLogin, githubCallback,
+    TELEMETRY_KEY, telemetryEnabled, setTelemetry, reportUsage, adminStats, mirrorStats
   };
 })(window);

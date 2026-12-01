@@ -107,35 +107,42 @@
   /* ================= 启动 ================= */
   boot();
 
+  // GitHub 回调失败时的可读错误，等 showAuth 渲染后显示
+  let bootAuthError = '';
+
   async function boot() {
-    // GitHub 回调：GitHub 授权后带 code/state 回到 /?gh=1。前端把这两个参数
-    // 转交 Worker 的 /gh/callback（GET，credentials:include 接收会话 Cookie），
-    // 服务端换 token 并下发 cl_session，之后再用 /me 拿到登录态。
+    // GitHub 回调：GitHub 带 code/state 回到 /?gh=1。
+    // state 由前端生成并存 sessionStorage，这里本地比对；不再依赖跨站 Cookie。
+    // 随后把 code/state 交给 Worker 换会话，token 由 api.js 自动落到 localStorage。
     if (location.search.indexOf('gh=1') >= 0) {
       const params = new URLSearchParams(location.search);
       const code = params.get('code');
-      const state = params.get('state');
-      history.replaceState({}, '', location.pathname);
-      if (Api && Api.configured()) {
+      const state = params.get('state') || '';
+      const denied = params.get('error');
+      const readSS = (k) => { try { return sessionStorage.getItem(k) || ''; } catch (e) { return ''; } };
+      const storedState = readSS('cl_oauth_state');
+      const wantAdmin = readSS('cl_oauth_to') === 'admin';
+      try { sessionStorage.removeItem('cl_oauth_state'); sessionStorage.removeItem('cl_oauth_to'); } catch (e) { }
+      history.replaceState({}, '', location.pathname + location.hash);
+      if (denied) {
+        bootAuthError = 'GitHub 授权被取消或拒绝';
+      } else if (!code || !storedState || state !== storedState) {
+        bootAuthError = '登录状态校验失败，请重新点一次 GitHub 登录';
+      } else if (Api && Api.configured()) {
         try {
-          let cb = null;
-          if (code && state && Api.githubCallback) {
-            cb = await Api.githubCallback(code, state);
-          }
+          await Api.githubCallback(code, state); // token 自动存进 localStorage
           const r = await Api.me();
           if (r && r.account) {
             const acc = await S.upsertCloudAccount(r.account);
-            // 从开发端发起的 GitHub 登录：不留在用户端，直接送回去。
-            // 是不是真能进由 admin.html 再问服务端（同样的白名单）。
-            if ((cb && cb.to === 'admin') || (r && r.admin && sessionStorage.getItem('cl_want_admin') === '1')) {
-              sessionStorage.removeItem('cl_want_admin');
-              location.replace('admin.html');
-              return;
-            }
+            // 从开发端发起的登录：直接送回开发端，能不能进由 admin.html 再问服务端。
+            if (wantAdmin) { location.replace('admin.html'); return; }
             await afterCloudLogin(acc, r.account);
             return;
           }
-        } catch (e) { /* 落到下面正常登录页 */ }
+          bootAuthError = 'GitHub 登录成功，但读取账号失败，请重试';
+        } catch (e) {
+          bootAuthError = (e && e.message) || 'GitHub 登录失败，请重试';
+        }
       }
     }
     if (S.isDemo && S.isDemo() && sessionStorage.getItem('cl_demo') === '1') {
@@ -214,6 +221,7 @@
     $('#fName').value = draft.name;
     $('#fPass').value = draft.pass;
     applyAuthMode(mode);
+    if (bootAuthError) { setAuthErr(bootAuthError); bootAuthError = ''; }
 
     $$('.auth-tabs button').forEach((b) => {
       b.onclick = () => { resetMode = false; mode = b.dataset.tab; applyAuthMode(mode); };
@@ -306,7 +314,8 @@
           await Api.resetPassword(email, code, pass);
           const r = await Api.login(email, pass);
           profile = r.account;
-          acc = await S.current() || await S.upsertCloudAccount(profile);
+          // 不能用 S.current()：那可能是旧的本地访客会话，会把 uid 弄错
+          acc = await S.upsertCloudAccount(profile);
         } else if (Api && Api.configured()) {
           // 云端注册/登录：拉伸在浏览器，Worker 只做一次 HMAC
           const r = mode === 'login' ? await Api.login(email, pass) : await Api.register(email, code, pass, name);
@@ -316,7 +325,9 @@
           // 未配置云端时，注册/登录退回本机 IndexedDB（零成本、离线可用）
           acc = mode === 'login' ? await S.login(email, pass) : await S.signup(email, pass, name);
         }
-        if ((mode === 'signup' || resetMode) && Api && Api.configured()) await afterCloudLogin(acc, profile);
+        // 登录 / 注册 / 重置统一走同一条收尾：合并本机访客数据、同步计数、上报 app_open。
+        // 之前只在注册时调用，导致邮箱登录的用户本机数据不会并入云账号。
+        if (profile && Api && Api.configured()) await afterCloudLogin(acc, profile);
         else await enter(acc);
         toast(resetMode ? '密码已重置，欢迎回来' : (mode === 'login' ? '欢迎回来' : '账号已创建'));
         resetMode = false;
@@ -355,12 +366,26 @@
     toast('已退出演示，填写信息即可开始记录');
   }
 
+  // 云端会话滑动续期：本地 7 天滚动、云端原来固定 7 天，第 8 天会出现
+  // 「本机还登录着，但云端接口全 401」。每次进入应用续一次，过期则明确提示。
+  function refreshCloudSession(acc) {
+    if (!(Api && Api.configured && Api.configured())) return;
+    if (!acc || acc.provider === 'local' || acc.id === 'demo') return;
+    Api.refreshSession().then(() => { state.cloudExpired = false; }).catch((e) => {
+      if (e && e.status === 401) {
+        state.cloudExpired = true;
+        toast('云端登录已过期，请退出后重新登录（本机数据仍在）', 'warn');
+      }
+    });
+  }
+
   async function enter(acc) {
     state.me = acc;
     state.role = await S.roleOf(acc);
     $('#auth').hidden = true;
     $('#app').hidden = false;
     const fab = $('#themeFab'); if (fab) fab.hidden = false; // 进入应用后才显示主题悬浮按钮
+    refreshCloudSession(acc);
 
     $('#meName').textContent = acc.name;
     $('#meAvatar').textContent = String(acc.name || '?').slice(0, 1);
@@ -397,6 +422,9 @@
         try { await S.clearChatData(state.me.id); } catch (e) { /* 清失败也别把退出卡住 */ }
       }
       stopRealtime();
+      // 先注销云端会话再清本地：否则 Worker 的 cl_session 还在，
+      // 共用电脑上换个人打开 admin.html 仍是上一个人的身份。
+      if (Api && Api.configured()) { try { await Api.logout(); } catch (e) { } }
       S.logout();
       location.reload();
     };
@@ -424,6 +452,19 @@
     goto(state.partners.length ? 'overview' : 'local');
   }
 
+  // 追踪对象数量变化后同步到云端（只传计数，不含任何聊天内容）。
+  // 以前只在注册时同步一次，监管台的「追踪对象」因此长期失真。
+  let partnerSyncTimer = null;
+  function schedulePartnerCountSync() {
+    if (!(Api && Api.configured && Api.configured())) return;
+    if (!state.me || state.me.provider === 'local') return;
+    if (S.isDemo && S.isDemo()) return;
+    clearTimeout(partnerSyncTimer);
+    partnerSyncTimer = setTimeout(() => {
+      Api.syncCounts((state.partners || []).length).catch(() => { });
+    }, 1500);
+  }
+
   async function loadPartners() {
     state.partners = await S.listPartners(state.me.id);
     if (!state.pid && state.partners.length) state.pid = state.partners[0].id;
@@ -431,6 +472,7 @@
       state.pid = state.partners.length ? state.partners[0].id : null;
     }
     renderPartnerList();
+    schedulePartnerCountSync();
   }
 
   /* ================= 侧栏 ================= */
@@ -2641,7 +2683,7 @@
       try {
         const data = JSON.parse(await f.text());
         const r = await S.importBackup(data);
-        toast('已导入 ' + r.rows + ' 条记录');
+        toast('已导入 ' + r.rows + ' 条记录' + (r.skipped ? '，跳过 ' + r.skipped + ' 条' : ''));
         goto('settings', { quiet: true });
       } catch (err) { toast('导入失败：' + err.message, 'warn'); }
     };

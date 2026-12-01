@@ -75,10 +75,35 @@ function makeD1() {
       }
       accounts.set(a.id, a); return null;
     }
-    if (s.includes('UPDATE accounts SET password_hash')) {
-      const a = findAccount((x) => x.id === b[2]); if (a) { a.password_hash = b[0]; a.salt = b[1]; } return null;
+    // 通用 UPDATE accounts：支持 `col=?`、`col=col+1` 和字面量。
+    // 之前只硬编码了 password_hash，新增的绑定 GitHub / 计数同步会静默不生效。
+    if (s.startsWith('UPDATE accounts')) {
+      const m = s.match(/UPDATE accounts SET (.+?) WHERE id=\?/i);
+      if (!m) return null;
+      const a = findAccount((x) => x.id === b[b.length - 1]);
+      if (!a) return null;
+      let bi = 0;
+      m[1].split(',').forEach((part) => {
+        const eq = part.indexOf('=');
+        if (eq < 0) return;
+        const lhs = part.slice(0, eq).trim();
+        const rhs = part.slice(eq + 1).trim();
+        if (rhs === '?') a[lhs] = b[bi++];
+        else if (new RegExp('^' + lhs + '\\s*\\+\\s*1$', 'i').test(rhs)) a[lhs] = (a[lhs] || 0) + 1;
+        else if (/^null$/i.test(rhs)) a[lhs] = null;
+        else if (/^-?\d+$/.test(rhs)) a[lhs] = Number(rhs);
+        else a[lhs] = rhs.replace(/^'|'$/g, '');
+      });
+      return null;
     }
     if (s.includes('INTO sessions')) { sessions.set(b[0], { account_id: b[1], expires_at: b[3] }); return null; }
+    if (s.startsWith('DELETE FROM sessions WHERE account_id')) {
+      for (const [k, v] of sessions) if (v.account_id === b[0]) sessions.delete(k);
+      return null;
+    }
+    if (s.startsWith('UPDATE sessions SET expires_at')) {
+      const v = sessions.get(b[1]); if (v) v.expires_at = b[0]; return null;
+    }
     if (s.includes('FROM sessions') && s.startsWith('SELECT')) return sessions.get(b[0]) || null;
     if (s.startsWith('DELETE FROM sessions')) { sessions.delete(b[0]); return null; }
     return null;
@@ -362,14 +387,26 @@ async function call(env, path, { method = 'GET', body, origin = 'http://localhos
       .bind(id, id + '@example.com', 'a', null, null, 'github', Date.now(), Date.now(), 1, ghId, null).run();
     env.DB._sessions.set(sha(tok), { account_id: id, expires_at: Date.now() + 3600e3 });
   };
-  // 未配置
+  // GET /admin/stats 只读：即使 query 里带 mirror=1 也不能触发任何 GitHub 写操作
   const env = { DB: makeD1(), PEPPER: 'p', SITE_ORIGIN: 'http://localhost:5173' };
   await seedAdmin(env, 'a_admin2', 'tok_admin2', 'gh_106427909');
-  const req = new Request('https://api.test/admin/stats?mirror=1', { method: 'GET', headers: { Origin: 'http://localhost:5173', Cookie: 'cl_session=tok_admin2' } });
-  const res = await worker.fetch(req, env, {});
-  const d = await res.json();
-  ok(res.status === 200, 'mirror=1 且未配置 token -> 统计仍 200');
-  ok(d.mirror && d.mirror.mirrored === false && d.mirror.reason === 'not_configured', '镜像未配置时明确标记 mirrored:false/no-config');
+  const origFetch0 = globalThis.fetch;
+  let ghCalls = 0;
+  globalThis.fetch = async () => { ghCalls++; return new Response('{}', { status: 200 }); };
+  try {
+    const req = new Request('https://api.test/admin/stats?mirror=1', { method: 'GET', headers: { Origin: 'http://localhost:5173', Cookie: 'cl_session=tok_admin2' } });
+    const res = await worker.fetch(req, env, {});
+    const d = await res.json();
+    ok(res.status === 200 && d.stats && d.mirror === undefined, 'GET /admin/stats 只读，不再返回 mirror 副作用结果');
+    ok(ghCalls === 0, 'GET 带 mirror=1 也不会触发 GitHub 写操作（CSRF 已关闭）');
+  } finally { globalThis.fetch = origFetch0; }
+
+  // POST /admin/mirror：未配置 token 时明确说明
+  const reqM0 = new Request('https://api.test/admin/mirror?days=30', { method: 'POST', headers: { Origin: 'http://localhost:5173', Cookie: 'cl_session=tok_admin2' } });
+  const resM0 = await worker.fetch(reqM0, env, {});
+  const dM0 = await resM0.json();
+  ok(resM0.status === 200, 'mirror 未配置 token -> 200');
+  ok(dM0.mirror && dM0.mirror.mirrored === false && dM0.mirror.reason === 'not_configured', '镜像未配置时明确标记 mirrored:false/no-config');
 
   // 已配置：mock GitHub contents API，验证 Bearer token 只在服务端发往 api.github.com
   const env2 = { DB: makeD1(), PEPPER: 'p', SITE_ORIGIN: 'http://localhost:5173', GH_MIRROR_TOKEN: 'server_only_pat', GH_MIRROR_REPO: 'owner/repo' };
@@ -382,7 +419,7 @@ async function call(env, path, { method = 'GET', body, origin = 'http://localhos
     return new Response('{"content":{}}', { status: 200 }); // PUT 写入
   };
   try {
-    const req2 = new Request('https://api.test/admin/stats?mirror=1', { method: 'GET', headers: { Origin: 'http://localhost:5173', Cookie: 'cl_session=tok_admin3' } });
+    const req2 = new Request('https://api.test/admin/mirror?days=30', { method: 'POST', headers: { Origin: 'http://localhost:5173', Cookie: 'cl_session=tok_admin3' } });
     const res2 = await worker.fetch(req2, env2, {});
     const d2 = await res2.json();
     ok(res2.status === 200 && d2.mirror && d2.mirror.mirrored === true, '配置后镜像成功 mirrored:true');
@@ -390,6 +427,137 @@ async function call(env, path, { method = 'GET', body, origin = 'http://localhos
     ok(!!put, '请求打到了 GitHub contents API');
     ok(put && put.auth === 'Bearer server_only_pat', 'PAT 只作为 Bearer 从服务端发往 GitHub');
     ok(seen.every((s) => s.auth === 'Bearer server_only_pat'), '所有 GitHub 请求都带服务端 token');
+  } finally { globalThis.fetch = origFetch; }
+
+  // 非白名单 / 未登录 / 非 POST 都不能镜像
+  const reqMAnon = new Request('https://api.test/admin/mirror', { method: 'POST', headers: { Origin: 'http://localhost:5173' } });
+  const resMAnon = await worker.fetch(reqMAnon, env, {});
+  ok(resMAnon.status === 401, '/admin/mirror 未登录 -> 401');
+  const reqMGet = new Request('https://api.test/admin/mirror', { method: 'GET', headers: { Origin: 'http://localhost:5173', Cookie: 'cl_session=tok_admin2' } });
+  const resMGet = await worker.fetch(reqMGet, env, {});
+  ok(resMGet.status === 404, '/admin/mirror 必须是 POST');
+}
+
+// --- 12. 会话注销 / 续期 / 改密失效旧会话 ---
+{
+  const { createHash, createHmac } = await import('node:crypto');
+  const sha = (s) => createHash('sha256').update(s).digest('hex');
+  const hmac = (pep, data) => createHmac('sha256', pep).update(data).digest('hex');
+
+  const env = { DB: makeD1(), PEPPER: 'pepper', SITE_ORIGIN: 'http://localhost:5173' };
+  await env.DB.prepare('INSERT INTO accounts(id,email,name,password_hash,salt,provider,created_at,last_login,login_count,partner_count,github_id,avatar) VALUES(?,?,?,?,?,?,?,?,?,0,?,?)')
+    .bind('a_sess', 'sess@example.com', 'S', 'oldhash', 'a'.repeat(32), 'password', Date.now(), Date.now(), 1, null, null).run();
+
+  // 注销：/logout 后旧 Cookie 必须立刻失效
+  env.DB._sessions.set(sha('tok_logout'), { account_id: 'a_sess', expires_at: Date.now() + 3600e3 });
+  const reqOut = new Request('https://api.test/logout', { method: 'POST', headers: { Origin: 'http://localhost:5173', Cookie: 'cl_session=tok_logout' } });
+  const resOut = await worker.fetch(reqOut, env, {});
+  ok(resOut.status === 200, '/logout 返回 200');
+  const reqMe = new Request('https://api.test/me', { method: 'GET', headers: { Origin: 'http://localhost:5173', Cookie: 'cl_session=tok_logout' } });
+  const resMe = await worker.fetch(reqMe, env, {});
+  ok(resMe.status === 401, '注销后旧会话访问 /me -> 401');
+
+  // 续期：过期的会话不能续；有效会话续期后 expires_at 变新且重新下发 Cookie
+  env.DB._sessions.set(sha('tok_old'), { account_id: 'a_sess', expires_at: Date.now() - 1000 });
+  const reqOld = new Request('https://api.test/session/refresh', { method: 'POST', headers: { Origin: 'http://localhost:5173', Cookie: 'cl_session=tok_old' } });
+  const resOld = await worker.fetch(reqOld, env, {});
+  ok(resOld.status === 401, '过期会话不能续期');
+
+  env.DB._sessions.set(sha('tok_live'), { account_id: 'a_sess', expires_at: Date.now() + 1000 });
+  const before = env.DB._sessions.get(sha('tok_live')).expires_at;
+  const reqRf = new Request('https://api.test/session/refresh', { method: 'POST', headers: { Origin: 'http://localhost:5173', Cookie: 'cl_session=tok_live' } });
+  const resRf = await worker.fetch(reqRf, env, {});
+  const after = env.DB._sessions.get(sha('tok_live')).expires_at;
+  ok(resRf.status === 200 && after > before, '有效会话续期后 expires_at 变新');
+  ok((resRf.headers.get('Set-Cookie') || '').includes('cl_session='), '续期会重新下发会话 Cookie');
+
+  // 改密：验证码正确后，该账号所有旧会话都必须失效
+  const code = '123456';
+  env.DB._codes.set('sess@example.com', {
+    code_hash: hmac('pepper', code + '|sess@example.com'),
+    expires_at: Date.now() + 60e3, tries: 0, created_at: Date.now()
+  });
+  env.DB._sessions.set(sha('tok_before_reset'), { account_id: 'a_sess', expires_at: Date.now() + 3600e3 });
+  const reqReset = new Request('https://api.test/password/reset', {
+    method: 'POST',
+    headers: { Origin: 'http://localhost:5173', 'Content-Type': 'application/json' },
+    body: JSON.stringify({ email: 'sess@example.com', code, salt: 'c'.repeat(32), stretched: 'd'.repeat(64) })
+  });
+  const resReset = await worker.fetch(reqReset, env, {});
+  ok(resReset.status === 200, '改密接口成功');
+  ok(!env.DB._sessions.has(sha('tok_before_reset')), '改密后账号的所有旧会话被删除');
+
+  // PEPPER 缺失：密码接口 fail closed，不能拿 "undefined" 当密钥
+  const envNoPepper = { DB: makeD1(), SITE_ORIGIN: 'http://localhost:5173' };
+  const reqNo = new Request('https://api.test/login', {
+    method: 'POST',
+    headers: { Origin: 'http://localhost:5173', 'Content-Type': 'application/json' },
+    body: JSON.stringify({ email: 'sess@example.com', stretched: 'd'.repeat(64) })
+  });
+  const resNo = await worker.fetch(reqNo, envNoPepper, {});
+  ok(resNo.status === 503, '缺少 PEPPER -> /login 503（不静默用弱密钥）');
+  ok(envNoPepper.DB._accounts.size === 0, '缺少 PEPPER 时不会写入任何账号数据');
+}
+
+// --- 13. GitHub 登录与已有邮箱账号自动绑定（不再 500） ---
+{
+  const { createHash } = await import('node:crypto');
+  const sha = (s) => createHash('sha256').update(s).digest('hex');
+  const env = {
+    DB: makeD1(), PEPPER: 'p', SITE_ORIGIN: 'http://localhost:5173',
+    GH_CLIENT_ID: 'cid', GH_CLIENT_SECRET: 'csecret'
+  };
+  // 已存在的邮箱密码账号
+  await env.DB.prepare('INSERT INTO accounts(id,email,name,password_hash,salt,provider,created_at,last_login,login_count,partner_count,github_id,avatar) VALUES(?,?,?,?,?,?,?,?,?,0,?,?)')
+    .bind('a_existing', 'foo@example.com', '旧昵称', 'h', 'a'.repeat(32), 'password', Date.now(), Date.now(), 3, null, null).run();
+
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = async (url) => {
+    const u = String(url);
+    if (u.includes('/login/oauth/access_token')) return new Response('{"access_token":"gho_test"}', { status: 200 });
+    if (u.endsWith('/user/emails')) return new Response('[{"email":"foo@example.com","primary":true,"verified":true}]', { status: 200 });
+    if (u.endsWith('/user')) return new Response('{"id":123,"login":"foo","name":"Foo","email":"foo@example.com","avatar_url":"https://x/a.png"}', { status: 200 });
+    return new Response('{}', { status: 404 });
+  };
+  try {
+    // 旧客户端带 Cookie 时仍然校验，state 不匹配必须拒绝
+    const badStateReq = new Request('https://api.test/gh/callback?code=abc&state=' + 'b'.repeat(32), {
+      method: 'GET', headers: { Origin: 'http://localhost:5173', Cookie: 'cl_oauth_state=' + 'c'.repeat(32) }
+    });
+    const badStateRes = await worker.fetch(badStateReq, env, {});
+    ok(badStateRes.status === 400, '旧客户端 state Cookie 不匹配 -> 400');
+
+    const st = 'a'.repeat(32);
+    // 新客户端不带 cl_oauth_state Cookie：state 由前端 sessionStorage 比对
+    const req = new Request('https://api.test/gh/callback?code=abc&state=' + st, {
+      method: 'GET', headers: { Origin: 'http://localhost:5173' }
+    });
+    const res = await worker.fetch(req, env, {});
+    const d = await res.json();
+    ok(res.status === 200, 'GitHub 登录同邮箱不再 500');
+    ok(d.account && d.account.id === 'a_existing', '登录复用已有邮箱账号');
+    ok(env.DB._accounts.size === 1, '没有新建重复账号');
+    const merged = env.DB._accounts.get('a_existing');
+    ok(merged && merged.github_id === 'gh_123', '已有账号被写入 github_id，完成绑定');
+    ok(merged && merged.provider === 'password', '绑定不改原 provider，邮箱密码登录仍可用');
+    ok(typeof d.token === 'string' && d.token.length === 64, 'GitHub 登录返回 Bearer Token（不依赖跨站 Cookie）');
+
+    // Bearer 是主通道：只带 Authorization、不带 Cookie 也能读到账号
+    const reqMe = new Request('https://api.test/me', {
+      method: 'GET', headers: { Origin: 'http://localhost:5173', Authorization: 'Bearer ' + d.token }
+    });
+    const resMe = await worker.fetch(reqMe, env, {});
+    const meData = await resMe.json();
+    ok(resMe.status === 200 && meData.account && meData.account.id === 'a_existing', '仅凭 Bearer Token 访问 /me 成功');
+
+    // Bearer 注销后立刻失效
+    const reqOut = new Request('https://api.test/logout', {
+      method: 'POST', headers: { Origin: 'http://localhost:5173', Authorization: 'Bearer ' + d.token }
+    });
+    const resOut = await worker.fetch(reqOut, env, {});
+    ok(resOut.status === 200, 'Bearer 注销返回 200');
+    const resMe2 = await worker.fetch(reqMe, env, {});
+    ok(resMe2.status === 401, '注销后 Bearer Token 立即失效');
   } finally { globalThis.fetch = origFetch; }
 }
 

@@ -162,7 +162,6 @@
     const ghBtn = $('#gGhBtn');
     if (ghBtn) ghBtn.onclick = () => {
       try {
-        sessionStorage.setItem('cl_want_admin', '1');
         Api.githubLogin('admin');
       } catch (e) { $('#gErr').textContent = e.message; }
     };
@@ -269,6 +268,10 @@
       : (state.role.level === 'owner' ? '总开发者 · 本机唯一' : '授权开发者');
     $('#logoutBtn').onclick = async () => {
       if (!(await confirmDlg({ title: '退出开发端', text: '只是退出登录，不会删除任何数据。', okText: '退出' }))) return;
+      // 必须先注销 Worker 会话：boot() 会优先用 /me 恢复云端身份，
+      // 只清本地 session 的话刷新后会立刻被旧 Cookie 送回控制台。
+      const Api = root.CLApi;
+      if (Api && Api.configured && Api.configured()) { try { await Api.logout(); } catch (e) { } }
       S.logout(); location.reload();
     };
     sideDrawer({ side: '#side', toggle: '#sideToggle' });
@@ -472,6 +475,8 @@
 
   /* ---------------- 用户与记录 ---------------- */
   async function viewUsers() {
+    // 服务端白名单账号：直接读云端真实账号，否则换一台电脑会看到空列表
+    if (state.serverAdmin && root.CLApi && root.CLApi.adminAccounts) return viewUsersLive();
     const rows = await S.adminUserRows();
     const kw = state.search.toLowerCase();
     const list = rows.filter((u) => !kw || (u.name + u.email).toLowerCase().includes(kw));
@@ -513,6 +518,63 @@
       si.onkeydown = (e) => { if (e.key === 'Enter') viewUsers(); };
     }
     $$('[data-uid]').forEach((tr) => tr.onclick = () => openUser(+tr.dataset.uid));
+  }
+
+  /* 云端真实账号列表：只展示服务端确实持有的元数据字段，
+     不伪造「消息数 / 导入次数」这类只在本机 IndexedDB 里才有的数字。 */
+  async function viewUsersLive() {
+    const Api = root.CLApi;
+    const kw = state.search.toLowerCase();
+    const shell = (body) => `
+      ${head('用户与记录 · 云端', '来自 Worker D1 的账号元数据 · 不含任何聊天内容', `
+        <div class="row" style="position:relative">
+          ${icon('search', 14)}
+          <input class="input" id="searchInput" placeholder="搜索昵称或邮箱" value="${esc(state.search)}"
+            style="height:34px;width:210px;padding-left:30px">
+        </div>`)}
+      ${body}`;
+    $('#main').innerHTML = shell(`<div class="card pad center muted small" style="padding:48px">正在读取云端账号…</div>`);
+    const si = $('#searchInput');
+    if (si) {
+      si.oninput = () => { state.search = si.value; };
+      si.onkeydown = (e) => { if (e.key === 'Enter') viewUsersLive(); };
+    }
+    try {
+      const r = await Api.adminAccounts();
+      const all = r.accounts || [];
+      const list = all.filter((u) => !kw || ((u.name || '') + (u.email || '')).toLowerCase().includes(kw));
+      const table = `
+        <div class="card">
+          <div class="card-head"><div><h3>云端账号</h3><div class="sub">共 ${all.length} 个 · 仅元数据</div></div></div>
+          <div class="card-body table-wrap">
+            ${list.length ? `<table class="tb">
+              <thead><tr><th>用户</th><th>来源</th><th>追踪对象</th><th>登录次数</th><th>注册时间</th><th>最近登录</th></tr></thead>
+              <tbody>${list.map((u) => `<tr>
+                <td><div class="cell-main">${avatar(u.name || u.email || '?', S.pickColor(u.name || u.email || '?'), 32)}
+                  <div><div class="n">${esc(u.name || '—')}</div><div class="s">${esc(u.email || '—')}</div></div></div></td>
+                <td><span class="badge gray">${esc(u.provider || '—')}</span></td>
+                <td class="num">${u.partner_count || 0}</td>
+                <td class="num">${u.login_count || 0}</td>
+                <td class="small muted">${u.created_at ? fmtDateFull(u.created_at) : '—'}</td>
+                <td class="small muted">${u.last_login ? relTime(u.last_login) : '—'}</td>
+              </tr>`).join('')}</tbody>
+            </table>` : `<div class="empty"><p>没有匹配的用户</p></div>`}
+          </div>
+        </div>`;
+      $('#main').innerHTML = shell(table);
+      const si2 = $('#searchInput');
+      if (si2) {
+        si2.oninput = () => { state.search = si2.value; };
+        si2.onkeydown = (e) => { if (e.key === 'Enter') viewUsersLive(); };
+      }
+    } catch (e) {
+      const hint = e.status === 401
+        ? '云端会话未登录，请先在用户端用 GitHub 或邮箱登录。'
+        : (e.status === 403 ? '当前账号不在开发端白名单里。' : (e.message || '读取失败'));
+      $('#main').innerHTML = shell(`<div class="card">${empty('alert', '读取云端账号失败', hint, '<button class="btn ghost sm" id="uRetry">重试</button>')}</div>`);
+      const b = $('#uRetry');
+      if (b) b.onclick = () => viewUsersLive();
+    }
   }
 
   async function openUser(uid) {
@@ -696,10 +758,10 @@
     const btn = $('#mirBtn');
     if (btn) btn.onclick = async () => {
       const msg = $('#mirMsg');
-      if (!(Api && Api.adminStats)) return;
+      if (!(Api && Api.mirrorStats)) return;
       btn.disabled = true; msg.textContent = '正在镜像到 GitHub 仓库…';
       try {
-        const r = await Api.adminStats(30, true);
+        const r = await Api.mirrorStats(30);
         msg.textContent = r.mirror && r.mirror.mirrored
           ? '已把汇总快照写入仓库的 cl-stats.json ✓'
           : '镜像未生效：' + ((r.mirror && r.mirror.reason) || '未知') + '（需要在 Worker 配置 GH_MIRROR_TOKEN / GH_MIRROR_REPO）';

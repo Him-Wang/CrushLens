@@ -33,7 +33,9 @@ function cors(origin) {
     'Vary': 'Origin',
     'Access-Control-Allow-Credentials': 'true',
     'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
-    'Access-Control-Allow-Headers': 'Content-Type',
+    // Authorization 是主通道：Bearer Token 不依赖第三方 Cookie，
+    // Safari / 开启 Cookie 拦截的浏览器也能登录。
+    'Access-Control-Allow-Headers': 'Content-Type, Authorization',
     'Access-Control-Max-Age': '600'
   };
 }
@@ -99,8 +101,18 @@ function sessionCookie(token, maxAge) {
 }
 
 /* ---------------- session ---------------- */
+// 优先 Authorization: Bearer。Cookie 只作为旧客户端兼容通道，
+// 不再承担主登录态——跨站 Cookie 在 Safari / 第三方 Cookie 拦截下不可靠。
+function bearerToken(req) {
+  const h = req.headers.get('Authorization') || '';
+  const m = h.match(/^Bearer\s+([0-9a-f]{64})$/i);
+  return m ? m[1].toLowerCase() : null;
+}
+function requestToken(req) {
+  return bearerToken(req) || cookieValue(req, COOKIE);
+}
 async function readSession(env, req) {
-  const token = cookieValue(req, COOKIE);
+  const token = requestToken(req);
   if (!token) return null;
   const hash = await sha256Hex(token);
   const row = await env.DB.prepare('SELECT account_id, expires_at FROM sessions WHERE token_hash=?').bind(hash).first();
@@ -118,7 +130,11 @@ async function issueSession(env, accountId) {
 // Return a JSON response that also carries the session cookie.
 async function withSession(env, origin, accountId, payload, status) {
   const token = await issueSession(env, accountId);
-  return json(payload, status || 200, origin, { 'Set-Cookie': sessionCookie(token, Math.floor(SESSION_TTL / 1000)) });
+  // 同时把 token 放进响应体：前端存 localStorage 并用 Bearer 发请求。
+  // Cookie 仍然下发，只是作为旧客户端/兼容通道。
+  return json(Object.assign({}, payload, { token }), status || 200, origin, {
+    'Set-Cookie': sessionCookie(token, Math.floor(SESSION_TTL / 1000))
+  });
 }
 
 /* ---------------- rate limiting (D1, never KV) ---------------- */
@@ -247,6 +263,40 @@ async function sendCodeMail(env, email, code) {
   return { sent: true };
 }
 
+/* ---------------- admin 统计聚合（只读） ----------------
+   抽出来给 /admin/stats（GET）和 /admin/mirror（POST）共用，
+   确保「读数据」和「写镜像」是两个语义清晰的端点。 */
+async function buildStats(env, days) {
+  const since = Date.now() - days * 86400_000;
+  const [accAgg, evRows, kindRows, platformRows, bucketRows] = await Promise.all([
+    env.DB.prepare('SELECT COUNT(*) AS users, SUM(login_count) AS logins, SUM(partner_count) AS partners, MIN(created_at) AS first_at FROM accounts').first(),
+    env.DB.prepare('SELECT kind, created_at FROM usage_events WHERE created_at>=? ORDER BY created_at DESC LIMIT 5000').bind(since).all(),
+    env.DB.prepare('SELECT kind, COUNT(*) AS n FROM usage_events WHERE created_at>=? GROUP BY kind').bind(since).all(),
+    env.DB.prepare('SELECT platform, COUNT(*) AS n FROM usage_events WHERE kind=? AND created_at>=? AND platform IS NOT NULL GROUP BY platform').bind('import', since).all(),
+    env.DB.prepare('SELECT msg_bucket, COUNT(*) AS n FROM usage_events WHERE kind=? AND created_at>=? AND msg_bucket IS NOT NULL GROUP BY msg_bucket').bind('import', since).all()
+  ]);
+  const evList = evRows.results || [];
+  // 按天聚合活跃（服务端时区按 UTC 落桶，展示在前端）
+  const byDay = {};
+  for (const e of evList) {
+    const d = new Date(e.created_at).toISOString().slice(0, 10);
+    byDay[d] = (byDay[d] || 0) + 1;
+  }
+  return {
+    users: (accAgg && accAgg.users) || 0,
+    logins: (accAgg && accAgg.logins) || 0,
+    partners: (accAgg && accAgg.partners) || 0,
+    firstSignupAt: (accAgg && accAgg.first_at) || null,
+    windowDays: days,
+    events: evList.length,
+    byKind: Object.fromEntries((kindRows.results || []).map((r) => [r.kind, r.n])),
+    byPlatform: Object.fromEntries((platformRows.results || []).map((r) => [r.platform || '未知', r.n])),
+    msgBuckets: Object.fromEntries((bucketRows.results || []).map((r) => [String(r.msg_bucket), r.n])),
+    byDay,
+    recent: evList.slice(0, 30).map((e) => ({ kind: e.kind, at: e.created_at }))
+  };
+}
+
 /* ============================================================
  * Router
  * ============================================================ */
@@ -271,19 +321,31 @@ export default {
       return fail(403, '来源不被允许', origin);
     }
 
+    // 密码相关接口必须有 PEPPER：缺失时不能拿字符串 "undefined" 当密钥静默算哈希。
+    const PEPPER_ROUTES = ['/email/code', '/register', '/login', '/password/reset'];
+    if (PEPPER_ROUTES.includes(path) && !env.PEPPER) {
+      return fail(503, '服务端缺少 PEPPER 配置，密码相关接口暂不可用', origin);
+    }
+
     try {
       /* ---------- GitHub OAuth (server-side relay) ---------- */
       if (path === '/gh/login') {
         if (!env.GH_CLIENT_ID) return new Response('GitHub 登录尚未配置（缺少 GH_CLIENT_ID）', { status: 503 });
-        const state = randHex(16);
+        // state 由前端生成并保存在浏览器 sessionStorage，再透传给 GitHub。
+        // 不再写 cl_oauth_state Cookie：跨站 Cookie 在 Safari / 第三方 Cookie
+        // 拦截下会被丢弃，导致 GitHub 登录必然失败。
+        const rawState = String(url.searchParams.get('state') || '');
+        const state = /^[0-9a-f]{16,64}$/i.test(rawState) ? rawState : randHex(16);
         const auth = new URL('https://github.com/login/oauth/authorize');
         auth.searchParams.set('client_id', env.GH_CLIENT_ID);
-        auth.searchParams.set('redirect_uri', env.SITE_ORIGIN + '/?gh=1'); // callback proxy below
+        // 回调仍然回到站点，GitHub OAuth App 的回调地址无需改动。
+        auth.searchParams.set('redirect_uri', env.SITE_ORIGIN + '/?gh=1');
         auth.searchParams.set('scope', 'read:user user:email');
         auth.searchParams.set('state', state);
         auth.searchParams.set('allow_signup', 'true');
-        // to=admin 让开发端也能走同一个 GitHub 入口，回来后落到 admin.html。
-        // 只接受固定白名单值，避免被当成开放重定向。
+        // 兼容旧前端：仍然下发 state Cookie，但它是「可选加固」。
+        // 新前端 state 存在 sessionStorage，Safari 丢掉 Cookie 也能登录；
+        // 旧缓存页面则继续靠这个 Cookie 防登录 CSRF。
         const to = url.searchParams.get('to') === 'admin' ? 'admin' : '';
         const stateVal = to ? state + '.admin' : state;
         return new Response(null, {
@@ -296,13 +358,17 @@ export default {
       }
       if (path === '/gh/callback') {
         const code = url.searchParams.get('code');
-        const state = url.searchParams.get('state');
+        const state = String(url.searchParams.get('state') || '');
+        if (!code) return fail(400, '登录状态校验失败，请重试', origin);
+        // state 的合法性由前端拿 sessionStorage 里的值比对；服务端只做格式校验。
+        if (state && !/^[0-9a-f]{16,64}$/i.test(state)) return fail(400, '登录状态校验失败，请重试', origin);
+        // 旧客户端仍带 state Cookie：有就校验（防登录 CSRF），没有就交给前端本地 state。
         const saved = cookieValue(request, 'cl_oauth_state');
-        if (!code || !state || !saved) return fail(400, '登录状态校验失败，请重试', origin);
-        // 开发端登录时 cookie 里是 "<state>.admin"，比对前半段
-        const savedBase = String(saved).split('.')[0];
-        if (state !== saved && state !== savedBase) return fail(400, '登录状态校验失败，请重试', origin);
-        const wantAdmin = String(saved).indexOf('.admin') > 0;
+        if (saved) {
+          const savedBase = String(saved).split('.')[0];
+          if (state !== saved && state !== savedBase) return fail(400, '登录状态校验失败，请重试', origin);
+        }
+        const wantAdmin = saved ? String(saved).indexOf('.admin') > 0 : false;
         if (!env.GH_CLIENT_ID || !env.GH_CLIENT_SECRET) return fail(503, 'GitHub 登录尚未配置', origin);
         // exchange code -> token (server-side only; never exposed to browser)
         const tr = await fetch('https://github.com/login/oauth/access_token', {
@@ -321,24 +387,80 @@ export default {
         if (!ghRes.ok) return fail(401, '读取 GitHub 用户信息失败（' + ghRes.status + '）', origin);
         const g = await ghRes.json();
         const ghId = 'gh_' + g.id;
-        // reuse by github id
-        let acc = await env.DB.prepare('SELECT * FROM accounts WHERE github_id=?').bind(ghId).first();
+
+        // 取 GitHub 已验证的主邮箱。只有 verified 邮箱才允许和已有邮箱账号自动绑定，
+        // 避免别人把公开邮箱改成你的邮箱来撞库。
+        let verifiedEmail = '';
+        try {
+          const emRes = await fetch('https://api.github.com/user/emails', {
+            headers: { 'Authorization': 'Bearer ' + tok.access_token, 'User-Agent': 'CrushLens', 'Accept': 'application/vnd.github+json' }
+          });
+          if (emRes.ok) {
+            const list = await emRes.json();
+            if (Array.isArray(list)) {
+              const pick = list.find((e) => e && e.email && e.verified && e.primary)
+                || list.find((e) => e && e.email && e.verified);
+              if (pick) verifiedEmail = String(pick.email).trim().toLowerCase();
+            }
+          }
+        } catch (e) { /* 读邮箱失败则退回公开邮箱 */ }
+        const email = verifiedEmail || String(g.email || '').trim().toLowerCase()
+          || (String(g.login || 'github') + '@users.noreply.github.com');
         const now = Date.now();
-        if (!acc) {
-          const id = 'gh_' + randHex(12);
-          await env.DB.prepare('INSERT INTO accounts(id,email,name,provider,github_id,avatar,created_at,last_login,login_count,partner_count) VALUES(?,?,?,?,?,?,?,?,?,0)')
-            .bind(id, g.email || (g.login + '@users.noreply.github.com'), g.name || g.login, 'github', ghId, g.avatar_url, now, now, 1).run();
-          acc = await env.DB.prepare('SELECT * FROM accounts WHERE id=?').bind(id).first();
-          await recordUsage(env, 'signup');
-        } else {
+        const selById = (id) => env.DB.prepare('SELECT * FROM accounts WHERE id=?').bind(id).first();
+
+        // 1) 先按不可变的 GitHub id 复用
+        let acc = await env.DB.prepare('SELECT * FROM accounts WHERE github_id=?').bind(ghId).first();
+        if (acc) {
           await env.DB.prepare('UPDATE accounts SET last_login=?, login_count=login_count+1, name=?, avatar=? WHERE id=?')
             .bind(now, g.name || g.login, g.avatar_url, acc.id).run();
+          acc = (await selById(acc.id)) || acc;
           await recordUsage(env, 'login');
+        } else {
+          // 2) 同邮箱已有账号：只在 GitHub 邮箱 verified 时自动绑定。
+          //    保留原 provider，邮箱密码登录不受影响；GitHub 变成第二种登录方式。
+          const byEmail = verifiedEmail
+            ? await env.DB.prepare('SELECT * FROM accounts WHERE email=?').bind(verifiedEmail).first()
+            : null;
+          // 该邮箱已经绑定到另一个 GitHub 身份：拒绝，绝不改写别人的 github_id。
+          if (byEmail && byEmail.github_id && byEmail.github_id !== ghId) {
+            return fail(409, '这个邮箱已绑定其他 GitHub 账号，请先用邮箱登录', origin);
+          }
+          if (byEmail) {
+            await env.DB.prepare('UPDATE accounts SET github_id=?, avatar=?, last_login=?, login_count=login_count+1 WHERE id=?')
+              .bind(ghId, byEmail.avatar || g.avatar_url, now, byEmail.id).run();
+            acc = (await selById(byEmail.id)) || byEmail;
+            await recordUsage(env, 'login');
+          } else {
+            // 3) 全新账号
+            const id = 'gh_' + randHex(12);
+            try {
+              await env.DB.prepare('INSERT INTO accounts(id,email,name,provider,github_id,avatar,created_at,last_login,login_count,partner_count) VALUES(?,?,?,?,?,?,?,?,?,0)')
+                .bind(id, email, g.name || g.login, 'github', ghId, g.avatar_url, now, now, 1).run();
+              acc = await selById(id);
+              await recordUsage(env, 'signup');
+            } catch (e) {
+              // 并发下可能撞唯一约束：再按 github id / verified email 收敛一次
+              acc = await env.DB.prepare('SELECT * FROM accounts WHERE github_id=?').bind(ghId).first();
+              if (!acc && verifiedEmail) {
+                const raced = await env.DB.prepare('SELECT * FROM accounts WHERE email=?').bind(verifiedEmail).first();
+                if (raced) {
+                  await env.DB.prepare('UPDATE accounts SET github_id=?, avatar=?, last_login=?, login_count=login_count+1 WHERE id=?')
+                    .bind(ghId, raced.avatar || g.avatar_url, now, raced.id).run();
+                  acc = (await selById(raced.id)) || raced;
+                  await recordUsage(env, 'login');
+                }
+              }
+              if (!acc) return fail(409, '这个邮箱已被其他账号占用，请先用该邮箱登录后再绑定 GitHub', origin);
+            }
+          }
         }
-        // Clear the oauth state cookie and set the session cookie together.
+        if (!acc) return fail(401, '账号创建失败，请重试', origin);
+        // token 放进响应体：前端用 Bearer，不依赖跨站 Cookie。
         const token = await issueSession(env, acc.id);
-        return json({ ok: true, account: publicAccount(acc), admin: isAdminAccount(env, acc), to: wantAdmin ? 'admin' : '' }, 200, origin, {
+        return json({ ok: true, account: publicAccount(acc), admin: isAdminAccount(env, acc), token, to: wantAdmin ? 'admin' : '' }, 200, origin, {
           'Set-Cookie': [
+            // 顺手清理旧版本留下的 state Cookie
             `cl_oauth_state=; Path=/; Max-Age=0; HttpOnly; Secure; SameSite=None`,
             sessionCookie(token, Math.floor(SESSION_TTL / 1000))
           ]
@@ -469,17 +591,32 @@ export default {
         const passwordHash = await hmacHex(env.PEPPER, stretched + '|' + salt);
         await env.DB.prepare('UPDATE accounts SET password_hash=?, salt=? WHERE id=?').bind(passwordHash, salt, acc.id).run();
         await env.DB.prepare('DELETE FROM codes WHERE email=?').bind(email).run();
+        // 改密后立刻踢掉所有旧会话：账号被盗时，攻击者手里的 Cookie 不能继续用。
+        await env.DB.prepare('DELETE FROM sessions WHERE account_id=?').bind(acc.id).run();
         await recordUsage(env, 'password_reset');
         return json({ ok: true }, 200, origin);
       }
 
       /* ---------- logout ---------- */
       if (path === '/logout' && request.method === 'POST') {
-        const token = cookieValue(request, COOKIE);
+        const token = requestToken(request);
         if (token) await env.DB.prepare('DELETE FROM sessions WHERE token_hash=?').bind(await sha256Hex(token)).run();
         const out = json({ ok: true }, 200, origin);
         out.headers.set('Set-Cookie', `${COOKIE}=; Path=/; Max-Age=0; HttpOnly; Secure; SameSite=None`);
         return out;
+      }
+
+      /* ---------- session refresh（滑动续期，避免本地还登录着云端已过期） ---------- */
+      if (path === '/session/refresh' && request.method === 'POST') {
+        const token = requestToken(request);
+        if (!token) return fail(401, '未登录', origin);
+        const hash = await sha256Hex(token);
+        const row = await env.DB.prepare('SELECT account_id, expires_at FROM sessions WHERE token_hash=?').bind(hash).first();
+        if (!row || row.expires_at < Date.now()) return fail(401, '登录已过期', origin);
+        const now = Date.now();
+        await env.DB.prepare('UPDATE sessions SET expires_at=? WHERE token_hash=?').bind(now + SESSION_TTL, hash).run();
+        // 同时返回 token：旧用户只有 Cookie 时，前端借此把 Bearer Token 落到 localStorage。
+        return json({ ok: true, token }, 200, origin, { 'Set-Cookie': sessionCookie(token, Math.floor(SESSION_TTL / 1000)) });
       }
 
       /* ---------- me ---------- */
@@ -528,37 +665,20 @@ export default {
         const me = await env.DB.prepare('SELECT * FROM accounts WHERE id=?').bind(id).first();
         if (!isAdminAccount(env, me)) return fail(403, '这个账号没有开发端权限', origin);
         const days = Math.max(1, Math.min(90, Math.floor(Number(url.searchParams.get('days')) || 14)));
-        const since = Date.now() - days * 86400_000;
-        const [accAgg, evRows, kindRows, platformRows, bucketRows] = await Promise.all([
-          env.DB.prepare('SELECT COUNT(*) AS users, SUM(login_count) AS logins, SUM(partner_count) AS partners, MIN(created_at) AS first_at FROM accounts').first(),
-          env.DB.prepare('SELECT kind, created_at FROM usage_events WHERE created_at>=? ORDER BY created_at DESC LIMIT 5000').bind(since).all(),
-          env.DB.prepare('SELECT kind, COUNT(*) AS n FROM usage_events WHERE created_at>=? GROUP BY kind').bind(since).all(),
-          env.DB.prepare('SELECT platform, COUNT(*) AS n FROM usage_events WHERE kind=? AND created_at>=? AND platform IS NOT NULL GROUP BY platform').bind('import', since).all(),
-          env.DB.prepare('SELECT msg_bucket, COUNT(*) AS n FROM usage_events WHERE kind=? AND created_at>=? AND msg_bucket IS NOT NULL GROUP BY msg_bucket').bind('import', since).all()
-        ]);
-        const evList = evRows.results || [];
-        // 按天聚合活跃（服务端时区按 UTC 落桶，展示在前端）
-        const byDay = {};
-        for (const e of evList) {
-          const d = new Date(e.created_at).toISOString().slice(0, 10);
-          byDay[d] = (byDay[d] || 0) + 1;
-        }
-        const stats = {
-          users: (accAgg && accAgg.users) || 0,
-          logins: (accAgg && accAgg.logins) || 0,
-          partners: (accAgg && accAgg.partners) || 0,
-          firstSignupAt: (accAgg && accAgg.first_at) || null,
-          windowDays: days,
-          events: evList.length,
-          byKind: Object.fromEntries((kindRows.results || []).map((r) => [r.kind, r.n])),
-          byPlatform: Object.fromEntries((platformRows.results || []).map((r) => [r.platform || '未知', r.n])),
-          msgBuckets: Object.fromEntries((bucketRows.results || []).map((r) => [String(r.msg_bucket), r.n])),
-          byDay,
-          recent: evList.slice(0, 30).map((e) => ({ kind: e.kind, at: e.created_at }))
-        };
-        const mirror = url.searchParams.get('mirror') === '1'
-          ? await mirrorStats(env, stats)
-          : { mirrored: false, reason: 'not_requested' };
+        // GET 只读。镜像这种有副作用的操作必须走 POST /admin/mirror，
+        // 否则任意站点的 <img src=".../admin/stats?mirror=1"> 都能借管理员会话触发写操作。
+        return json({ stats: await buildStats(env, days) }, 200, origin);
+      }
+
+      /* ---------- admin: 把汇总镜像到 GitHub（有副作用，必须 POST） ---------- */
+      if (path === '/admin/mirror' && request.method === 'POST') {
+        const id = await readSession(env, request);
+        if (!id) return fail(401, '未登录', origin);
+        const me = await env.DB.prepare('SELECT * FROM accounts WHERE id=?').bind(id).first();
+        if (!isAdminAccount(env, me)) return fail(403, '这个账号没有开发端权限', origin);
+        const days = Math.max(1, Math.min(90, Math.floor(Number(url.searchParams.get('days')) || 30)));
+        const stats = await buildStats(env, days);
+        const mirror = await mirrorStats(env, stats);
         return json({ stats, mirror }, 200, origin);
       }
 
@@ -574,8 +694,9 @@ export default {
 
       return fail(404, 'Not found', origin);
     } catch (err) {
-      // Never leak stack / secrets. Clear message, no white screen.
-      return fail(500, '服务暂时不可用：' + (err && err.message ? err.message : '未知错误'), origin);
+      // Never leak stack / SQL / secrets to the browser. Log server-side, reply generic.
+      console.error('CrushLens worker error:', err && err.stack ? err.stack : err);
+      return fail(500, '服务暂时不可用，请稍后再试', origin);
     }
   }
 };

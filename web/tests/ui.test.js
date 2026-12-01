@@ -71,6 +71,12 @@ const readAsset = (f) => fs.readFileSync(path.join(__dirname, '..', 'assets', f)
   T.apply('system');
   ok(attr['data-theme'] === 'rose', 'apply(system) 回到跟随系统的浅色（rose）');
 
+  section('4. 退出登录必须注销云端会话（P0 回归）');
+  const admin = readAsset('admin.js');
+  ok(/Api\.logout\(\)/.test(app), '用户端退出调用了 Api.logout()');
+  ok(/Api\.logout\(\)/.test(admin), '开发端退出调用了 Api.logout()');
+  ok(app.indexOf('if (profile && Api && Api.configured()) await afterCloudLogin') >= 0, '登录/注册/重置统一走 afterCloudLogin');
+
   console.log('\n────────────────────────────────────────────');
   console.log('结果：' + pass + ' 通过 / ' + fail + ' 失败');
   process.exit(fail === 0 ? 0 : 1);
