@@ -172,6 +172,47 @@ async function call(env, path, { method = 'GET', body, origin = 'http://localhos
   } finally { globalThis.fetch = origFetch; }
 }
 
+// --- 2b. EmailJS preferred: code goes through EmailJS, not Brevo ---
+{
+  const env = {
+    DB: makeD1(), PEPPER: 'pepper', BREVO_KEY: 'fake-brevo-key',
+    EMAILJS_SERVICE_ID: 'svc_1', EMAILJS_TEMPLATE_ID: 'tpl_1', EMAILJS_PUBLIC_KEY: 'pub_1',
+    SITE_ORIGIN: 'http://localhost:5173'
+  };
+  const origFetch = globalThis.fetch;
+  let called = null;
+  globalThis.fetch = async (url, init) => {
+    called = { url: String(url), body: JSON.parse(init.body) };
+    return new Response('OK', { status: 200 });
+  };
+  try {
+    const r = await call(env, '/email/code', { method: 'POST', body: { email: 'emailjs@example.com' } });
+    ok(r.status === 200 && r.data.sent === true, 'EmailJS configured -> 200 sent:true');
+    ok(called && called.url === 'https://api.emailjs.com/api/v1.0/email/send', 'EmailJS endpoint used instead of Brevo');
+    ok(called.body.service_id === 'svc_1' && called.body.template_id === 'tpl_1' && /^Fqj/.test(called.body.user_id || ''), 'EmailJS service/template passed through, canonical public key used');
+    const code = called.body.template_params && called.body.template_params.code;
+    ok(/^\d{6}$/.test(code || ''), 'EmailJS template_params.code is 6 digits');
+    ok(called.body.template_params.to_email === 'emailjs@example.com', 'EmailJS recipient passed through');
+    ok(env.DB._codes.size === 1, 'code hash stored in D1 when EmailJS succeeds');
+  } finally { globalThis.fetch = origFetch; }
+}
+
+// --- 2c. EmailJS failure: no silent success, no code stored ---
+{
+  const env = {
+    DB: makeD1(), PEPPER: 'pepper',
+    EMAILJS_SERVICE_ID: 'svc_1', EMAILJS_TEMPLATE_ID: 'tpl_1', EMAILJS_PUBLIC_KEY: 'pub_1',
+    SITE_ORIGIN: 'http://localhost:5173'
+  };
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = async () => new Response('{}', { status: 400 });
+  try {
+    const r = await call(env, '/email/code', { method: 'POST', body: { email: 'emailjs-fail@example.com' } });
+    ok(r.status !== 200, 'EmailJS failure -> non-200');
+    ok(env.DB._codes.size === 0, 'no code stored when EmailJS fails');
+  } finally { globalThis.fetch = origFetch; }
+}
+
 // --- 3. CORS: disallowed origin gets no ACAO header, no credentials ---
 {
   const env = { DB: makeD1(), PEPPER: 'p', SITE_ORIGIN: 'https://him-wang.github.io' };

@@ -4,9 +4,11 @@ compatibility_date = "2026-01-01"
 # No custom domain on purpose: the free *.workers.dev subdomain is used.
 # Set these secrets with `wrangler secret put <NAME>` (never commit values):
 #   GH_CLIENT_ID, GH_CLIENT_SECRET, BREVO_KEY, PEPPER, OWNER_EMAIL
+#   EMAILJS_PRIVATE_KEY (可选，服务端发送时更安全)
 #   GH_MIRROR_TOKEN   (可选) 用于把匿名统计镜像到 GitHub 仓库的 PAT，仅服务端持有
 # Set these vars (not secrets) with `wrangler variable put`:
 #   SITE_ORIGIN = https://him-wang.github.io/CrushLens
+#   EMAILJS_SERVICE_ID, EMAILJS_TEMPLATE_ID, EMAILJS_PUBLIC_KEY
 #   GH_MIRROR_REPO = owner/repo   (可选) 接收 cl-stats.json 的仓库
 #   GH_MIRROR_BRANCH = main       (可选，默认 main)
 
@@ -17,8 +19,13 @@ database_id = "04f9772c-6506-428d-bdd1-f5d02c59ff10"
 
 [vars]
 SITE_ORIGIN = "https://him-wang.github.io/CrushLens"
-# Brevo sender. Free tier: verify this sender in Brevo dashboard first.
+# Brevo fallback sender. Its domain must have SPF/DKIM; freemail domains will bounce.
 MAIL_FROM = "CrushLens <crushlens3170@foxmail.com>"
+# EmailJS (free 200/month). Outlook mailbox connected in EmailJS.
+EMAILJS_SERVICE_ID = "service_e89dagg"
+# Template ID 用后台 "Test It" 里显示的 template_g0vsrvm（页面 URL 上的 7p1fqco 不是 API 用的 ID）。
+EMAILJS_TEMPLATE_ID = "template_g0vsrvm"
+# Public Key 是可公开的标识符，已内置为 index.js 里的常量，无需再配置环境变量。
 # Anonymous stats mirror target (token is stored as a Worker secret, never here).
 GH_MIRROR_REPO = "Him-Wang/crushlens-stats"
 GH_MIRROR_BRANCH = "main"

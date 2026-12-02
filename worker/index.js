@@ -246,17 +246,56 @@ function publicAccount(a) {
   };
 }
 
-/* ---------------- Brevo mail ---------------- */
+/* ---------------- mail ---------------- */
+// EmailJS 的 Public Key 是可公开的标识符（不是密钥），内置为常量：
+// Cloudflare 环境变量里曾录入过一份错值，保留环境变量只会让发信持续 404。
+const EMAILJS_PUBLIC_KEY = 'FqjNlp1dNuir8hiSk';
+
 async function sendCodeMail(env, email, code) {
-  if (!env.BREVO_KEY) return { sent: false, reason: 'BREVO_KEY 尚未配置（部署后需 wrangler secret put BREVO_KEY）' };
+  const subject = '心动镜验证码';
+  const htmlContent = `<div style="font-family:sans-serif;line-height:1.7"><h2>心动镜 · 邮箱验证</h2><p>你的验证码是：</p><div style="font-size:34px;font-weight:700;letter-spacing:8px;color:#e11d48">${code}</div><p style="color:#76706c">10 分钟内有效。如果不是你本人操作，请忽略这封邮件。</p></div>`;
+
+  // Preferred: EmailJS sends through the connected mailbox, so SPF/DKIM stay valid.
+  if (env.EMAILJS_SERVICE_ID && env.EMAILJS_TEMPLATE_ID) {
+    const payload = {
+      service_id: env.EMAILJS_SERVICE_ID,
+      template_id: env.EMAILJS_TEMPLATE_ID,
+      user_id: EMAILJS_PUBLIC_KEY,
+      template_params: {
+        to_email: email,
+        email,
+        to_name: email.split('@')[0],
+        subject,
+        code,
+        passcode: code,
+        time: '10 分钟',
+        htmlContent
+      }
+    };
+    if (env.EMAILJS_PRIVATE_KEY) payload.accessToken = env.EMAILJS_PRIVATE_KEY;
+    const resp = await fetch('https://api.emailjs.com/api/v1.0/email/send', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload)
+    });
+    if (!resp.ok) {
+      let detail = '';
+      try { detail = (await resp.text()).slice(0, 120); } catch (e) { }
+      return { sent: false, reason: '邮件服务返回 ' + resp.status + (detail ? ' ' + detail : '') };
+    }
+    return { sent: true };
+  }
+
+  // Fallback: Brevo (requires a verified sender whose domain has SPF/DKIM).
+  if (!env.BREVO_KEY) return { sent: false, reason: '邮件服务未配置' };
   const resp = await fetch('https://api.brevo.com/v3/smtp/email', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', 'api-key': env.BREVO_KEY },
     body: JSON.stringify({
       sender: { name: 'CrushLens', email: (env.MAIL_FROM || '').match(/<(.+)>/)?.[1] || 'no-reply@crushlens.workers.dev' },
       to: [{ email, name: email.split('@')[0] }],
-      subject: '心动镜验证码',
-      htmlContent: `<div style="font-family:sans-serif;line-height:1.7"><h2>心动镜 · 邮箱验证</h2><p>你的验证码是：</p><div style="font-size:34px;font-weight:700;letter-spacing:8px;color:#e11d48">${code}</div><p style="color:#76706c">10 分钟内有效。如果不是你本人操作，请忽略这封邮件。</p></div>`
+      subject,
+      htmlContent
     })
   });
   if (!resp.ok) return { sent: false, reason: '邮件服务返回 ' + resp.status };
@@ -490,7 +529,7 @@ export default {
         // 先发信、成功后才落库：发信失败时不留无效的验证码行，也不让限流额度被白耗。
         // 不回传验证码本身，也不回传邮件服务的内部细节，避免泄露可用于重置密码的凭据。
         const mail = await sendCodeMail(env, email, code);
-        if (!mail.sent) return fail(502, '验证码邮件发送失败，请稍后重试或改用 GitHub 登录', origin);
+        if (!mail.sent) return fail(502, '验证码邮件发送失败（' + (mail.reason || '未知') + '），请稍后重试或改用 GitHub 登录', origin);
         const now = Date.now();
         await env.DB.prepare('INSERT INTO codes(email,code_hash,expires_at,tries,created_at) VALUES(?,?,?,?,?) ON CONFLICT(email) DO UPDATE SET code_hash=excluded.code_hash, expires_at=excluded.expires_at, tries=0, created_at=excluded.created_at')
           .bind(email, await hmacHex(env.PEPPER, code + '|' + email), now + CODE_TTL, 0, now).run();
