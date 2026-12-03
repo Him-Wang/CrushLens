@@ -134,7 +134,7 @@ function loadApi() {
     globalThis.location = { href: '' };
     new Function('window', read('api.js'))(globalThis);
     const A = globalThis.CLApi;
-    ok(A.base() === 'https://crushlens-api.crushlens.workers.dev', '未配置时 base() 返回已部署的官方地址');
+    ok(A.base() === 'https://crushlens-d1gg2dew7bcbd08f3-1548448392.ap-shanghai.app.tcloudbase.com', '未配置时 base() 返回已部署的官方地址');
     ok(A.configured() === true, '新用户默认即视为已配置，登录按钮可直接用');
     A.setBase('https://custom.example.com');
     ok(A.base() === 'https://custom.example.com', '用户自定义地址可覆盖默认值');
