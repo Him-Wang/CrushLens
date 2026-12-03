@@ -20,6 +20,9 @@ worker/.wrangler-local/
 worker/.npm-cache-wrangler/
 worker/.xdg-config/
 
+# CloudBase function dependencies (installed before packing the zip)
+cloudbase/node_modules/
+
 # IDE / OS noise
 .vs/
 .vscode/

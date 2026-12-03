@@ -1,0 +1,2 @@
+#!/bin/bash
+cd /var/user && exec node server.js

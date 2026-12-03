@@ -11,7 +11,7 @@
   'use strict';
 
   const BASE_KEY = 'cl_api_base';
-  const DEFAULT_BASE = 'https://crushlens-api.crushlens.workers.dev';
+  const DEFAULT_BASE = 'https://crushlens-d1gg2dew7bcbd08f3-1548448392.ap-shanghai.app.tcloudbase.com';
   // 主登录态：Bearer Token。跨站 Cookie 在 Safari / 第三方 Cookie 拦截下会被丢弃，
   // 所以 Cookie 只作为旧客户端兼容通道，前端一律优先带 Authorization。
   const TOKEN_KEY = 'cl_session_token';
